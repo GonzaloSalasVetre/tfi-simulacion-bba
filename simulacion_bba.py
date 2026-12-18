@@ -101,7 +101,7 @@ class SimuladorBBA:
         self.ultima_c = None
         self.eventos = deque(maxlen=9)
         self.marcas = []                 # (t, texto) de perturbaciones
-        self.hist = {c: [] for c in ("t", "B", "R", "Rv", "C", "r", "e", "rebuf", "arranque")}
+        self.hist = {c: [] for c in ("t", "B", "R", "Rr", "Rv", "C", "r", "e", "rebuf", "arranque")}
         self._prox_muestra = 0.0
         self._t_rep = 0.0
         self._suma_R = 0.0
@@ -114,6 +114,8 @@ class SimuladorBBA:
         """Factor de tamaño de cada chunk respecto del promedio (complejidad de escena)."""
         desviacion_estandar = 0.30 * math.sqrt(1 - 0.85 ** 2)
         e = self.rng.normal(0, desviacion_estandar, N_CHUNKS)
+        # Filtro AR(1): x[n] = e[n] + 0,85·x[n-1]. Da exactamente lo mismo que
+        # scipy.signal.lfilter([1], [1, -0.85], e), sin tener que importar scipy.
         x = np.empty(N_CHUNKS)
         acum = 0.0
         for n, en in enumerate(e.tolist()):
@@ -133,7 +135,11 @@ class SimuladorBBA:
         k %= N_CHUNKS
         base = self.vbr_base[k] if self.p.vbr else 1.0
         return base * self.vbr_extra[k]
-    
+
+    def tasa_real(self):
+        """Tasa real del chunk en descarga [kb/s]: tamaño real (con VBR) dividido por su duración."""
+        return self.tam_actual / V
+
     def tam(self, i, k):
         """Tamaño del chunk k en la tasa i [kb]."""
         return V * TASAS[i] * self.factor_chunk(k)
@@ -201,6 +207,8 @@ class SimuladorBBA:
         i, top = self.idx, len(TASAS) - 1
         if self.B <= self.r():
             return 0
+        if self.B >= self.r() + self.colchon():
+            return top                                   # reservorio superior: siempre Rmax
         f = V * self.mapa(self.B)                       # tamaño de chunk máximo sugerido [kb]
         if i < top and self._tam_ref(i + 1) <= f:       # barrera Rate+
             j = i + 1
@@ -318,6 +326,7 @@ class SimuladorBBA:
         h["t"].append(self.t)
         h["B"].append(self.B)
         h["R"].append(self.R)
+        h["Rr"].append(self.tasa_real() if self.descargando else np.nan)
         h["Rv"].append(self.R_vista if self.reproduciendo else np.nan)
         h["C"].append(self.C)
         h["r"].append(self.r())
@@ -374,11 +383,12 @@ class SimuladorBBA:
         h = self.hist
         with open(archivo, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
-            w.writerow(["t_s", "buffer_s", "tasa_pedida_kbps", "tasa_reproducida_kbps", "capacidad_kbps",
+            w.writerow(["t_s", "buffer_s", "tasa_pedida_kbps", "tasa_real_chunk_kbps", "tasa_reproducida_kbps", "capacidad_kbps",
                         "reservorio_s", "error_s", "rebuffer", "fase_arranque"])
-            for f_ in zip(*(h[c] for c in ("t", "B", "R", "Rv", "C", "r", "e", "rebuf", "arranque"))):
+            for f_ in zip(*(h[c] for c in ("t", "B", "R", "Rr", "Rv", "C", "r", "e", "rebuf", "arranque"))):
                 w.writerow([f"{f_[0]:.1f}", f"{f_[1]:.2f}", f"{f_[2]:.0f}", "" if np.isnan(f_[3]) else f"{f_[3]:.0f}",
-                            f"{f_[4]:.0f}", f"{f_[5]:.1f}", f"{f_[6]:.2f}", int(f_[7]), int(f_[8])])
+                            "" if np.isnan(f_[4]) else f"{f_[4]:.0f}",
+                            f"{f_[5]:.0f}", f"{f_[6]:.1f}", f"{f_[7]:.2f}", int(f_[8]), int(f_[9])])
 
 
 # ---------------------------------------------------------------------------
@@ -386,6 +396,7 @@ class SimuladorBBA:
 # ---------------------------------------------------------------------------
 class Tablero:
     COL_B, COL_R, COL_C, COL_REF, COL_E = "#1f6fd1", "#d1621f", "#7a7a7a", "#2e9e5b", "#8a3fc2"
+    COL_RR = "#e8a87c"
     INTERVALO_MS = 50            # período de refresco del tablero
     CUADROS_POR_PANEL = 4        # el panel de texto se actualiza 1 de cada 4 cuadros (5 veces por segundo)
     ATRASO_MAX = 0.25            # tope de tiempo real que se recupera en un cuadro [s]
@@ -427,13 +438,15 @@ class Tablero:
 
         ax = self.ax_r
         (self.l_C,) = ax.plot([], [], color=self.COL_C, lw=1, alpha=0.8, label="Capacidad C(t)")
+        (self.l_Rr,) = ax.plot([], [], color=self.COL_RR, lw=1.1, drawstyle="steps-post",
+                               label="Tasa real del chunk (VBR)")
         (self.l_R,) = ax.plot([], [], color=self.COL_R, lw=1.8, drawstyle="steps-post", label="Tasa pedida R(t)")
         (self.l_Rv,) = ax.plot([], [], color="#111", lw=1, ls=":", drawstyle="steps-post",
                                label="Tasa que ve el usuario")
         for tasa in TASAS:
             ax.axhline(tasa, color="#ccc", lw=0.6, zorder=0)
         ax.set_ylabel("kb/s")
-        ax.legend(loc="upper left", fontsize=8, ncol=3)
+        ax.legend(loc="upper left", fontsize=8, ncol=4)
         ax.grid(alpha=0.2)
 
         ax = self.ax_e
@@ -459,7 +472,7 @@ class Tablero:
         # y el panel de texto. Se marcan como "animados": el resto de la figura (ejes,
         # grilla, leyendas, sliders, botones) se dibuja una sola vez, se guarda como fondo
         # y en cada cuadro solo se redibujan estos elementos encima.
-        self._curvas = [self.l_B, self.l_r, self.l_rc, self.l_reb, self.l_C, self.l_R, self.l_Rv, self.l_e]
+        self._curvas = [self.l_B, self.l_r, self.l_rc, self.l_reb, self.l_C, self.l_Rr, self.l_R, self.l_Rv, self.l_e]
         self._leyendas = [a.get_legend() for a in (self.ax_b, self.ax_r, self.ax_e)]
         for artista in (*self._curvas, self.txt):
             artista.set_animated(True)
@@ -628,7 +641,7 @@ class Tablero:
     def _actualizar_curvas(self):
         s = self.sim
         n = int(VENTANA / MUESTREO) + 2
-        h = {c: np.asarray(s.hist[c][-n:]) for c in ("t", "B", "R", "Rv", "C", "r", "e", "rebuf")}
+        h = {c: np.asarray(s.hist[c][-n:]) for c in ("t", "B", "R", "Rr", "Rv", "C", "r", "e", "rebuf")}
         t = h["t"]
         if len(t) == 0:
             return
@@ -638,6 +651,7 @@ class Tablero:
         self.l_rc.set_data(t, rc)
         reb = h["rebuf"].astype(bool)
         self.l_reb.set_data(t[reb], np.zeros(reb.sum()))
+        self.l_Rr.set_data(t, h["Rr"])
         self.l_R.set_data(t, h["R"])
         self.l_Rv.set_data(t, h["Rv"])
         self.l_C.set_data(t, h["C"])
@@ -648,7 +662,8 @@ class Tablero:
         # sumo, una vez por segundo real.
         salto = max(10.0, s.p.velocidad)
         t1 = max(VENTANA, math.ceil(s.t / salto) * salto)
-        tope = max(RMAX * 1.12, math.ceil(float(h["C"].max()) * 1.08 / self.PASO_TASAS) * self.PASO_TASAS)
+        pico = max(float(h["C"].max()), float(np.nanmax(h["Rr"])) if np.isfinite(h["Rr"]).any() else 0.0)
+        tope = max(RMAX * 1.12, math.ceil(pico * 1.08 / self.PASO_TASAS) * self.PASO_TASAS)
         if (t1, tope) != self._vista:
             self._vista = (t1, tope)
             self.ax_b.set_xlim(t1 - VENTANA, t1)
@@ -690,6 +705,8 @@ class Tablero:
             f"Colchón              {s.colchon():7.1f} s",
             "",
             f"Tasa pedida R        {s.R:7.0f} kb/s",
+            f"Tasa real del chunk  {s.tasa_real():7.0f} kb/s",
+            f"Factor VBR phi_k     {s.factor_chunk(s.k):7.2f}",
             f"Tasa que ve usuario  {s.R_vista:7.0f} kb/s",
             f"Capacidad real C     {s.C:7.0f} kb/s",
             f"Capacidad medida c[k]{c_med} kb/s",
